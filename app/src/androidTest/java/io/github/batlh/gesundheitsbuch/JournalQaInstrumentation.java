@@ -320,8 +320,14 @@ public final class JournalQaInstrumentation extends Instrumentation {
         require(!new String(bytes,java.nio.charset.StandardCharsets.ISO_8859_1).contains(PLAN),"plan text not plaintext in stored file");
         click("Back","Zurück");click("Settings / data","Einstellungen / Daten");
         click("System / light / dark","System / Hell / Dunkel");
+        Activity priorActivity=current;
+        ActivityMonitor recreation=addMonitor("io.github.batlh.gesundheitsbuch.MainActivity",null,false);
         dialogChoice(new String[]{"Appearance","Darstellung"},"Dark","Dunkel");
-        // Activity recreates after theme selection. Do not retain or manipulate that stale Activity.
+        // Match a newly created Activity, not a stale accessibility root or prior Activity.
+        Activity replacement=waitForMonitorWithTimeout(recreation,15000L);
+        require(replacement!=null && replacement!=priorActivity,"theme choice creates a new Activity instance");
+        current=replacement;
+        waitForIdleSync();
         long until=SystemClock.uptimeMillis()+15000L;
         boolean homeAgain=false;
         while(SystemClock.uptimeMillis()<until){
@@ -329,7 +335,121 @@ public final class JournalQaInstrumentation extends Instrumentation {
             SystemClock.sleep(200L);
         }
         require(homeAgain,"home visible again after dark-theme recreation");
+        checkDarkTheme("after-recreate");
     }
+
+    // Inspect only the synthetic QA application's known preference keys.
+    // SharedPreferencesImpl restores .bak before XML if an atomic write was interrupted.
+    private String[] persistedDisplayPreferences() {
+        java.io.File prefs=new java.io.File(new java.io.File(current.getDataDir(),"shared_prefs"),
+                current.getLocalClassName()+".xml");
+        java.io.File backup=new java.io.File(prefs.getPath()+".bak");
+        String theme="missing",child="missing";
+        boolean recovering=backup.isFile();
+        if(recovering)prefs=backup;
+        if(!prefs.isFile())return new String[]{theme,child,"missing",Boolean.toString(recovering)};
+        try(java.io.FileInputStream in=new java.io.FileInputStream(prefs)) {
+            org.xmlpull.v1.XmlPullParser parser=android.util.Xml.newPullParser();
+            parser.setInput(in,"UTF-8");
+            for(int event=parser.getEventType();event!=org.xmlpull.v1.XmlPullParser.END_DOCUMENT;event=parser.next()){
+                if(event!=org.xmlpull.v1.XmlPullParser.START_TAG)continue;
+                String name=parser.getAttributeValue(null,"name");
+                if("string".equals(parser.getName())&&"theme".equals(name))theme=safeTheme(parser.nextText());
+                else if("boolean".equals(parser.getName())&&"child".equals(name)){
+                    String value=parser.getAttributeValue(null,"value");
+                    child="true".equals(value)?"true":"false".equals(value)?"false":"invalid";
+                }
+            }
+            return new String[]{theme,child,"read",Boolean.toString(recovering)};
+        }catch(Exception e){return new String[]{"unreadable","unreadable",e.getClass().getSimpleName(),Boolean.toString(recovering)};}
+    }
+    private static String safeTheme(String value){
+        return "system".equals(value)||"light".equals(value)||"dark".equals(value)?value:"missing".equals(value)?"missing":"invalid";
+    }
+    private static int meanRgb(int color){
+        return (android.graphics.Color.red(color)+android.graphics.Color.green(color)+android.graphics.Color.blue(color))/3;
+    }
+    private static double channel(double x){return x<=0.04045?x/12.92:Math.pow((x+0.055)/1.055,2.4);}
+    private static double luminance(int color){
+        return .2126*channel(android.graphics.Color.red(color)/255.0)
+                +.7152*channel(android.graphics.Color.green(color)/255.0)
+                +.0722*channel(android.graphics.Color.blue(color)/255.0);
+    }
+    private static int composite(int foreground,int background){
+        int a=android.graphics.Color.alpha(foreground);
+        return android.graphics.Color.rgb(
+                (android.graphics.Color.red(foreground)*a+android.graphics.Color.red(background)*(255-a)+127)/255,
+                (android.graphics.Color.green(foreground)*a+android.graphics.Color.green(background)*(255-a)+127)/255,
+                (android.graphics.Color.blue(foreground)*a+android.graphics.Color.blue(background)*(255-a)+127)/255);
+    }
+    private static double contrast(int foreground,int background){
+        double one=luminance(composite(foreground,background)),two=luminance(background);
+        return (Math.max(one,two)+.05)/(Math.min(one,two)+.05);
+    }
+    private static String hexColor(int color){return String.format(java.util.Locale.ROOT,"#%08x",color);}
+    private void checkDarkTheme(String checkpoint){
+        // No screenshot, file export, journal values, identifiers or secret material.
+        // Capture visible UI colors in memory, at the title row's blank left padding.
+        String[] disk=persistedDisplayPreferences();
+        AtomicReference<String> memory=new AtomicReference<>("missing");
+        AtomicReference<Boolean> child=new AtomicReference<>(false);
+        int[] values={0xffffffff,0,0,0,0,0,0,0};
+        String[] windowType={"unresolved"};
+        boolean[] valid={false,false};
+        runOnMainSync(()->{
+            android.content.SharedPreferences pref=current.getPreferences(Context.MODE_PRIVATE);
+            memory.set(safeTheme(pref.getString("theme","missing")));
+            child.set(pref.getBoolean("child",false));
+            values[3]=current.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            android.util.TypedValue window=new android.util.TypedValue();
+            if(current.getTheme().resolveAttribute(android.R.attr.windowBackground,window,true)){
+                values[4]=window.resourceId;values[5]=window.type;values[6]=window.data;
+                windowType[0]=Integer.toString(window.type);
+            }
+            android.content.res.TypedArray attributes=current.obtainStyledAttributes(new int[]{android.R.attr.colorBackground});
+            try{valid[0]=attributes.hasValue(0);values[0]=attributes.getColor(0,0xffffffff);}finally{attributes.recycle();}
+            TextView title=null;
+            for(View view:views())if(view instanceof TextView && view.isShown()
+                    && matches(((TextView)view).getText().toString(),"Gesundheitsbuch · QA")){
+                title=(TextView)view;break;
+            }
+            if(title==null)return;
+            values[1]=title.getCurrentTextColor();
+            View decor=current.getWindow().getDecorView();
+            int[] titlePos=new int[2],decorPos=new int[2];
+            title.getLocationInWindow(titlePos);decor.getLocationInWindow(decorPos);
+            // The MainActivity's body has 18dp horizontal padding: x=title left - 2
+            // lies on the underlying displayed background, not the glyphs/button.
+            int x=titlePos[0]-decorPos[0]-2, y=titlePos[1]-decorPos[1]+title.getHeight()/2;
+            if(decor.getWidth()<=0||decor.getHeight()<=0||x<0||y<0
+                    ||x>=decor.getWidth()||y>=decor.getHeight())return;
+            android.graphics.Bitmap pixel=android.graphics.Bitmap.createBitmap(1,1,android.graphics.Bitmap.Config.ARGB_8888);
+            try{
+                android.graphics.Canvas canvas=new android.graphics.Canvas(pixel);
+                canvas.translate(-x,-y);
+                decor.draw(canvas);
+                values[2]=pixel.getPixel(0,0);
+                valid[1]=android.graphics.Color.alpha(values[2])==255;
+            }finally{pixel.recycle();}
+        });
+        double ratio=contrast(values[1],values[2]);
+        sendStatus(0,status("THEME_DIAG checkpoint="+checkpoint+" memory.theme="+memory.get()
+                +" disk.theme="+disk[0]+" memory.child="+child.get()+" disk.child="+disk[1]
+                +" disk.status="+disk[2]+" backupPresent="+disk[3]+" systemUiModeNight="+values[3]
+                +" attr.colorBackground="+hexColor(values[0])+" attr.present="+valid[0]
+                +" attr.windowBackground.resource="+values[4]+" attr.windowBackground.type="+windowType[0]
+                +" attr.windowBackground.data="+hexColor(values[6])
+                +" rendered.background="+hexColor(values[2])+" pixel.opaque="+valid[1]
+                +" title.textColor="+hexColor(values[1])+" title.contrast="+String.format(java.util.Locale.ROOT,"%.3f",ratio)));
+        require("dark".equals(memory.get()),"explicit dark preference in Activity memory "+checkpoint);
+        require("dark".equals(disk[0]),"explicit dark preference persisted on disk "+checkpoint);
+        require(child.get()&&"true".equals(disk[1]),"child preference persisted in memory and disk "+checkpoint);
+        require(valid[0]&&meanRgb(values[0])<128,checkpoint.equals("after-force-stop")
+                ?"dark platform theme restored after force-stop":"dark platform theme applied after recreation");
+        require(valid[1]&&meanRgb(values[2])<128,"rendered opaque title-row background is dark "+checkpoint);
+        require(ratio>=4.5,"actual title color has readable contrast on rendered dark background "+checkpoint);
+    }
+
     private void readPhase() throws Exception {
         launch();
         counts(1,2,1);
@@ -337,13 +457,7 @@ public final class JournalQaInstrumentation extends Instrumentation {
         JSONArray events=o.getJSONArray("events");
         JSONObject first=events.getJSONObject(0),last=events.getJSONObject(1);
         require("UNSURE".equals(first.getString("status"))&&"TAKEN".equals(last.getString("status")),"both states survive force-stop");
-        AtomicReference<Integer> bg=new AtomicReference<>(0xffffffff);
-        runOnMainSync(()->{
-            android.content.res.TypedArray attributes=current.obtainStyledAttributes(new int[]{android.R.attr.colorBackground});
-            try{bg.set(attributes.getColor(0,0xffffffff));}finally{attributes.recycle();}
-        });
-        int color=bg.get();
-        require((android.graphics.Color.red(color)+android.graphics.Color.green(color)+android.graphics.Color.blue(color))/3<128,"dark platform theme restored after force-stop");
+        checkDarkTheme("after-force-stop");
         require(first.getString("id").equals(last.getString("supersedes")),"audit chain survives force-stop");
         click("📅 Medication calendar","📅 Einnahmekalender");
         java.time.LocalDate scheduledDate=java.time.LocalDate.parse(o.getJSONArray("plans").getJSONObject(0).getString("start"));
