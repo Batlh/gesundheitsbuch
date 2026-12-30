@@ -42,7 +42,11 @@ public final class JournalQaInstrumentation extends Instrumentation {
             String phase=args==null?"":args.getString("phase","");
             if ("write".equals(phase)) writePhase();
             else if ("read".equals(phase)) readPhase();
-            else throw new AssertionError("Explicit phase=write/read required");
+            else if ("saf-export".equals(phase)) safExport();
+            else if ("saf-import".equals(phase)) safImport();
+            else if ("saf-reopen".equals(phase)) safReopen();
+            else if ("saf-reject".equals(phase)) safReject();
+            else throw new AssertionError("Explicit approved QA phase required");
             result.putString("stream","\nGHJ_QA_PASS phase="+phase+" checks="+checks+"\n");
             finish(Activity.RESULT_OK,result);
         } catch(Throwable failure) {
@@ -475,4 +479,282 @@ public final class JournalQaInstrumentation extends Instrumentation {
         click("Back","Zurück");click("Record measurements","Messwerte erfassen");
         require(hasText("My measurement book","Mein Messbuch"),"child mode preference survives force-stop");
     }
+
+    // Native SAF UI regression. All file operations are limited to one synthetic
+    // file on a fresh CI emulator, never a user's phone or a real health record.
+    private static final String SAF_NAME="ghj-r01-qa-boundary.json";
+    private static final String SAF_PATH="/sdcard/Download/"+SAF_NAME;
+    private static final int CAP=16*1024*1024;
+    private boolean pickerNode(AccessibilityNodeInfo n){
+        if(n==null||n.getPackageName()==null)return false;
+        String p=n.getPackageName().toString();
+        return p.equals("com.android.documentsui")||p.equals("com.google.android.documentsui");
+    }
+    private AccessibilityNodeInfo awaitPicker(){
+        long end=SystemClock.uptimeMillis()+20000L;
+        while(SystemClock.uptimeMillis()<end){
+            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(pickerNode(root))return root;
+            SystemClock.sleep(150L);
+        }
+        throw new AssertionError("Native DocumentsUI never opened");
+    }
+    private AccessibilityNodeInfo pickerFind(AccessibilityNodeInfo n,String id,String label,String desc,boolean edit){
+        if(n==null)return null;
+        if(pickerNode(n)&&n.isVisibleToUser()
+                &&(id==null||id.equals(n.getViewIdResourceName()))
+                &&(label==null||dialogLabelMatches(n.getText(),label))
+                &&(desc==null||dialogLabelMatches(n.getContentDescription(),desc))
+                &&(!edit||n.isEditable()))return n;
+        for(int i=0;i<n.getChildCount();i++){
+            AccessibilityNodeInfo found=pickerFind(n.getChild(i),id,label,desc,edit);
+            if(found!=null)return found;
+        }
+        return null;
+    }
+    private AccessibilityNodeInfo awaitPickerControl(String id,String label,String desc,boolean edit){
+        long end=SystemClock.uptimeMillis()+20000L;
+        while(SystemClock.uptimeMillis()<end){
+            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(pickerNode(root)){
+                AccessibilityNodeInfo hit=pickerFind(root,id,label,desc,edit);
+                if(hit!=null&&hit.isEnabled())return hit;
+            }
+            SystemClock.sleep(150L);
+        }
+        throw new AssertionError("Native picker control unavailable: "+id+" / "+label+" / "+desc+"\n"
+                +dialogDiagnostics(getUiAutomation(),new String[]{"Downloads","Show roots"},new String[]{"Save",SAF_NAME}));
+    }
+    private void pickerClick(String id,String label,String desc){
+        AccessibilityNodeInfo hit=awaitPickerControl(id,label,desc,false);
+        AccessibilityNodeInfo target=hit;
+        while(pickerNode(target)&&!target.isClickable())target=target.getParent();
+        require(pickerNode(target)&&target.isEnabled()&&target.isVisibleToUser()
+                &&target.performAction(AccessibilityNodeInfo.ACTION_CLICK),
+                "native picker action "+(label!=null?label:desc!=null?desc:id));
+        waitForIdleSync();
+    }
+    private void enablePickerIds(){
+        UiAutomation auto=getUiAutomation();
+        android.accessibilityservice.AccessibilityServiceInfo info=auto.getServiceInfo();
+        if(info==null)throw new AssertionError("No accessibility service info");
+        info.flags|=android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        auto.setServiceInfo(info);
+    }
+    private void awaitOwn(String... labels){
+        long end=SystemClock.uptimeMillis()+60000L;
+        while(SystemClock.uptimeMillis()<end){
+            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(ownNode(root)&&findDialogLabel(root,labels)!=null){waitForIdleSync();return;}
+            SystemClock.sleep(200L);
+        }
+        throw new AssertionError("Expected app window did not return: "+String.join(" / ",labels)
+                +"\n"+dialogDiagnostics(getUiAutomation(),labels,new String[0]));
+    }
+    private void negativeDialog(String[] markers){
+        long end=SystemClock.uptimeMillis()+15000L;
+        while(SystemClock.uptimeMillis()<end){
+            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(ownNode(root)&&findDialogLabel(root,markers)!=null)
+                for(AccessibilityNodeInfo n:root.findAccessibilityNodeInfosByViewId("android:id/button2")){
+                    if(ownNode(n)&&n.isVisibleToUser()&&n.isEnabled()&&n.isClickable()
+                            &&dialogLabelMatches(n.getText(),"Cancel","Abbrechen")
+                            &&n.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                        waitForIdleSync();require(true,"explicit cancel confirmation");return;
+                    }
+                }
+            SystemClock.sleep(150L);
+        }
+        throw new AssertionError("Expected cancellation control unavailable");
+    }
+    private void nativeBack(){
+        require(pickerNode(awaitPicker()),"native picker active before cancel");
+        // Back can first hide the DocumentsUI filename keyboard.
+        for(int attempt=0;attempt<3;attempt++){
+            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(ownNode(root)){require(true,"native Back cancels picker");return;}
+            if(!pickerNode(root))throw new AssertionError("Unexpected window during native cancellation");
+            long now=SystemClock.uptimeMillis();
+            boolean sent=getUiAutomation().injectInputEvent(new android.view.KeyEvent(now,now,android.view.KeyEvent.ACTION_DOWN,android.view.KeyEvent.KEYCODE_BACK,0),true)
+                &&getUiAutomation().injectInputEvent(new android.view.KeyEvent(now,SystemClock.uptimeMillis(),android.view.KeyEvent.ACTION_UP,android.view.KeyEvent.KEYCODE_BACK,0),true);
+            if(!sent)throw new AssertionError("Native Back injection failed");
+            long until=SystemClock.uptimeMillis()+1500;
+            while(SystemClock.uptimeMillis()<until){
+                if(ownNode(getUiAutomation().getRootInActiveWindow())){require(true,"native Back cancels picker");return;}
+                SystemClock.sleep(150);
+            }
+        }
+        throw new AssertionError("Native picker did not cancel");
+    }
+    private void selectDownloads(){
+        // Verified AOSP API33 strings: drawer_open "Show roots"; Downloads root.
+        AccessibilityNodeInfo root=awaitPicker();
+        if(pickerFind(root,null,null,"Hide roots",false)==null)pickerClick(null,null,"Show roots");
+        pickerClick(null,"Downloads",null);
+    }
+    private void beginExport(){
+        click("Export JSON backup","JSON-Sicherung exportieren");
+        dialogPositive(new String[]{"Export sensitive data?","Sensible Daten exportieren?"},"Choose file","Datei auswählen");
+        require(pickerNode(awaitPicker()),"real native CREATE_DOCUMENT picker");
+    }
+    private void beginImport(){
+        click("Import JSON (replace journal)","JSON importieren (Journal ersetzen)");
+        dialogPositive(new String[]{"Replace current journal?","Vorhandenes Journal ersetzen?"},"Choose file","Datei auswählen");
+        require(pickerNode(awaitPicker()),"real native OPEN_DOCUMENT picker");
+    }
+    private void saveNativeFile(){
+        selectDownloads();
+        AccessibilityNodeInfo name=awaitPickerControl("android:id/title",null,null,true);
+        Bundle value=new Bundle();
+        value.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,SAF_NAME);
+        require(name.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,value),"native filename input");
+        require(awaitPickerControl("android:id/title",SAF_NAME,null,true)!=null,"native exact filename");
+        pickerClick("android:id/button1","Save",null);
+        awaitOwn("Settings and data","Einstellungen und Daten");
+    }
+    private void openNativeFile(){
+        selectDownloads();
+        pickerClick(null,SAF_NAME,null);
+    }
+    private java.io.File journalFile(){return new java.io.File(getTargetContext().getNoBackupFilesDir(),"journal.v1.aes");}
+    private static String hexDigest(byte[] bytes){
+        StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();
+    }
+    private static String shaBytes(byte[] bytes)throws Exception{return hexDigest(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));}
+    private static String shaFile(java.io.File file)throws Exception{
+        java.security.MessageDigest d=java.security.MessageDigest.getInstance("SHA-256");
+        try(java.io.InputStream in=new java.io.FileInputStream(file)){
+            byte[] buf=new byte[8192];int n;while((n=in.read(buf))!=-1)d.update(buf,0,n);
+        }return hexDigest(d.digest());
+    }
+    private String shell(String command)throws Exception{
+        // Callers use only fixed QA emulator commands and fixed filename.
+        try(android.os.ParcelFileDescriptor fd=getUiAutomation().executeShellCommand(command);
+            java.io.InputStream in=new android.os.ParcelFileDescriptor.AutoCloseInputStream(fd)){
+            byte[] data=in.readNBytes(4097);
+            if(data.length>4096)throw new AssertionError("Unexpected shell output length");
+            return new String(data,java.nio.charset.StandardCharsets.UTF_8).trim();
+        }
+    }
+    private String[] exportFacts()throws Exception{
+        String raw=shell("if test -f "+SAF_PATH+"; then wc -c < "+SAF_PATH+"; sha256sum "+SAF_PATH+"; else echo MISSING; fi");
+        java.util.regex.Matcher m=java.util.regex.Pattern.compile("(\\d+)\\s+([0-9a-f]{64})\\s+\\S+").matcher(raw);
+        if(!m.matches())throw new AssertionError("Native output file unavailable or unreadable");
+        return new String[]{m.group(1),m.group(2)};
+    }
+    private java.io.File expectedDigestFile(){return new java.io.File(getTargetContext().getCacheDir(),"qa-saf-expected-sha.txt");}
+    private void writeExpected(String digest)throws Exception{
+        try(java.io.FileOutputStream out=new java.io.FileOutputStream(expectedDigestFile())){out.write(digest.getBytes(java.nio.charset.StandardCharsets.US_ASCII));}
+    }
+    private String expectedDigest()throws Exception{
+        try(java.io.FileInputStream in=new java.io.FileInputStream(expectedDigestFile())){
+            String value=new String(in.readNBytes(65),java.nio.charset.StandardCharsets.US_ASCII);
+            if(!value.matches("[0-9a-f]{64}"))throw new AssertionError("QA digest missing");
+            return value;
+        }
+    }
+    private static JSONObject syntheticMeasurement(int seq,String context)throws Exception{
+        return new JSONObject().put("id",new java.util.UUID(0x0000000000004000L,0x8000000000000000L+seq).toString())
+                .put("type","glucose").put("unit","mmol/L").put("value","5.4")
+                .put("recordedAt","2027-01-01T10:00:00Z").put("zone","UTC").put("context",context);
+    }
+    private static byte[] rawJson(JSONObject o){return o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);}
+    private static String fillBytes(int bytes){
+        if(bytes<0||bytes>1500)throw new IllegalArgumentException("fixture fill");
+        StringBuilder b=new StringBuilder();
+        for(int i=0;i<bytes/3;i++)b.append('界');
+        if(bytes%3==2)b.append('é');else if(bytes%3==1)b.append('x');
+        if(b.length()>500)throw new AssertionError("fixture context length");
+        return b.toString();
+    }
+    private JSONObject exactCapJournal()throws Exception{
+        JSONObject journal=new Store(getTargetContext()).blank();
+        JSONArray a=journal.getJSONArray("measurements");
+        int size=rawJson(journal).length,seq=1;
+        String filled=fillBytes(1500);
+        while(CAP-size>3000){
+            JSONObject m=syntheticMeasurement(seq++,filled);
+            size+=rawJson(m).length+(a.length()==0?0:1);a.put(m);
+        }
+        JSONObject m1=syntheticMeasurement(seq++,""),m2=syntheticMeasurement(seq++,"");
+        int payload=CAP-size-rawJson(m1).length-rawJson(m2).length-2;
+        int b1=payload/2,b2=payload-b1;
+        require(b1>0&&b2>0&&b1<1499&&b2<1499,"Android fixture remainder within bounds");
+        m1.put("context",fillBytes(b1));m2.put("context",fillBytes(b2));a.put(m1).put(m2);
+        return journal;
+    }
+    private void seedBoundary()throws Exception{
+        JSONObject o=exactCapJournal();
+        byte[] compact=Store.encodeCompact(o);
+        require(Store.MAX_JOURNAL_BYTES==CAP&&compact.length==CAP,"actual Android serializer schema-valid exactly 16777216 bytes");
+        writeExpected(shaBytes(compact));compact=null;
+        new Store(getTargetContext()).save(o);
+        require(journalFile().length()==CAP+29L,"actual encrypted exact-cap envelope size");
+    }
+    private void seedSmall()throws Exception{
+        Store store=new Store(getTargetContext());
+        JSONObject small=store.blank();
+        small.getJSONArray("measurements").put(syntheticMeasurement(1,"QA sentinel only"));
+        store.save(small);
+    }
+    private String currentModelDigest()throws Exception{
+        // Read actual Activity model, not an independently constructed fixture.
+        return shaBytes(Store.encodeCompact(((MainActivity)current).data));
+    }
+    private void safExport()throws Exception{
+        require("MISSING".equals(shell("if test -f "+SAF_PATH+"; then echo EXISTS; else echo MISSING; fi")),"fresh synthetic output absent");
+        seedBoundary();launch();enablePickerIds();
+        String encryptedBefore=shaFile(journalFile());
+        require(expectedDigest().equals(currentModelDigest()),"actual Activity reopens exact-cap journal");
+        click("Settings / data","Einstellungen / Daten");
+        beginExport();nativeBack();awaitOwn("Settings and data","Einstellungen und Daten");
+        require(encryptedBefore.equals(shaFile(journalFile())),"picker cancellation leaves encrypted journal byte-identical");
+        require("MISSING".equals(shell("if test -f "+SAF_PATH+"; then echo EXISTS; else echo MISSING; fi")),"picker cancellation created no QA output");
+        beginExport();saveNativeFile();
+        String[] facts=exportFacts();
+        require(Integer.toString(CAP).equals(facts[0]),"native export has exact 16 MiB length");
+        require(expectedDigest().equals(facts[1]),"native exported bytes match Android compact serializer");
+        require(encryptedBefore.equals(shaFile(journalFile())),"successful export leaves encrypted journal byte-identical");
+    }
+    private void safImport()throws Exception{
+        String[] facts=exportFacts();
+        require(Integer.toString(CAP).equals(facts[0])&&expectedDigest().equals(facts[1]),"native file exact cap still intact before import");
+        seedSmall();launch();enablePickerIds();
+        String encryptedBefore=shaFile(journalFile()),modelBefore=currentModelDigest();
+        click("Settings / data","Einstellungen / Daten");
+        beginImport();openNativeFile();
+        awaitOwn("Replace with validated file?","Geprüfte Datei ersetzen?");
+        require(encryptedBefore.equals(shaFile(journalFile())),"validation alone does not modify encrypted journal");
+        negativeDialog(new String[]{"Replace with validated file?","Geprüfte Datei ersetzen?"});
+        awaitOwn("Settings and data","Einstellungen und Daten");
+        require(encryptedBefore.equals(shaFile(journalFile()))&&modelBefore.equals(currentModelDigest()),"explicit replacement cancellation preserves encrypted file and model");
+        beginImport();openNativeFile();
+        awaitOwn("Replace with validated file?","Geprüfte Datei ersetzen?");
+        dialogPositive(new String[]{"Replace with validated file?","Geprüfte Datei ersetzen?"},"Replace","Ersetzen");
+        awaitOwn("Gesundheitsbuch · QA");
+        require(journalFile().length()==CAP+29L&&!encryptedBefore.equals(shaFile(journalFile())),"explicit replacement commits actual encrypted exact-cap journal");
+        require(expectedDigest().equals(currentModelDigest()),"native imported model matches exported UTF-8 bytes");
+    }
+    private void safReopen()throws Exception{
+        launch();
+        require(journalFile().length()==CAP+29L,"exact-cap encrypted journal survives force-stop");
+        require(expectedDigest().equals(currentModelDigest()),"restored journal after fresh process matches native export");
+    }
+    private void safReject()throws Exception{
+        String[] facts=exportFacts();
+        require(Integer.toString(CAP).equals(facts[0])&&expectedDigest().equals(facts[1]),"original QA native file verified before mutation");
+        require("APPENDED".equals(shell("printf ' ' >> "+SAF_PATH+" && echo APPENDED")),"append one legal JSON whitespace byte to synthetic file");
+        facts=exportFacts();
+        require(Integer.toString(CAP+1).equals(facts[0]),"native raw input exactly cap plus one");
+        seedSmall();launch();enablePickerIds();
+        String encryptedBefore=shaFile(journalFile()),modelBefore=currentModelDigest();
+        click("Settings / data","Einstellungen / Daten");
+        beginImport();openNativeFile();
+        awaitOwn("Not saved","Nicht gespeichert");
+        require(encryptedBefore.equals(shaFile(journalFile())),"oversize native import leaves actual encrypted file byte-identical");
+        require(modelBefore.equals(currentModelDigest()),"oversize native import leaves actual Activity model identical");
+        dialogPositive(new String[]{"Not saved","Nicht gespeichert"},"OK");
+        require(modelBefore.equals(shaBytes(Store.encodeCompact(readJournal()))),"oversize rejection retains decrypted persisted sentinel");
+    }
+
 }

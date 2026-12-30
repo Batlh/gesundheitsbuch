@@ -52,10 +52,86 @@ print('AVD registry and API33 x86_64 system image binding verified')
 PY
 "$EMULATOR" -avd gj_r01_ci -port 5554 -accel on -gpu swiftshader_indirect -no-window -no-audio -no-snapshot -no-boot-anim -no-metrics -wipe-data > "$RUNNER_TEMP/gj-emulator.log" 2>&1 &
 EMU_PID=$!
+# Record the exact direct child identity so a reused PID is never signalled.
+EMU_START=""
+read_emulator_stat() {
+  local raw
+  local -a fields
+  IFS= read -r raw < "/proc/$EMU_PID/stat" 2>/dev/null || return 1
+  # After the final ') ', index 0 is state, 1 is PPID, 19 is starttime.
+  read -r -a fields <<< "${raw##*) }"
+  [[ ${#fields[@]} -ge 20 ]] || return 1
+  EMU_STATE=${fields[0]}
+  EMU_PARENT=${fields[1]}
+  EMU_BIRTH=${fields[19]}
+}
+if read_emulator_stat && [[ "$EMU_PARENT" == "$$" ]]; then EMU_START=$EMU_BIRTH; fi
+emulator_state() {
+  if [[ ! -e "/proc/$EMU_PID/stat" ]]; then echo exited; return; fi
+  if ! read_emulator_stat; then
+    if [[ ! -e "/proc/$EMU_PID/stat" ]]; then echo exited; else echo unknown; fi
+    return
+  fi
+  if [[ -z "$EMU_START" || "$EMU_PARENT" != "$$" || "$EMU_BIRTH" != "$EMU_START" ]]; then
+    echo foreign; return
+  fi
+  if [[ "$EMU_STATE" == Z || "$EMU_STATE" == X ]]; then echo exited; else echo running; fi
+}
+poll_emulator_exit() {
+  local attempts="$1" state i
+  for ((i=0;i<attempts;i++)); do
+    state=$(emulator_state)
+    [[ "$state" == running ]] || { echo "$state"; return; }
+    sleep 0.25
+  done
+  emulator_state
+}
 cleanup() {
-  "$ADB" -s "$SERIAL" emu kill >/dev/null 2>&1 || true
-  kill "$EMU_PID" >/dev/null 2>&1 || true
-  wait "$EMU_PID" >/dev/null 2>&1 || true
+  local prior=$? state cleanup_rc=0 adb_rc=0 i adb_pid
+  trap - EXIT
+  set +e
+  state=$(emulator_state)
+  if [[ "$state" == running ]]; then
+    echo "Cleanup: requesting shutdown of owned emulator $EMU_PID"
+    # Bound adb itself, and do not wait indefinitely even if timeout cannot reap it.
+    timeout --signal=TERM --kill-after=3s 10s "$ADB" -s "$SERIAL" emu kill >/dev/null 2>&1 &
+    adb_pid=$!
+    for ((i=0;i<60;i++)); do
+      kill -0 "$adb_pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    if kill -0 "$adb_pid" 2>/dev/null; then
+      echo "Cleanup: adb timeout supervisor did not exit within 15s" >&2
+      cleanup_rc=1
+      # Do not signal a potentially reused PID; timeout already delivered TERM/KILL.
+    else
+      wait "$adb_pid"; adb_rc=$?
+      if ((adb_rc != 0)); then echo "Cleanup: adb shutdown returned $adb_rc; using owned-process fallback"; fi
+    fi
+    state=$(poll_emulator_exit 8)
+    if [[ "$state" == running && "$(emulator_state)" == running ]]; then
+      echo "Cleanup: sending TERM to owned emulator $EMU_PID"
+      kill -TERM "$EMU_PID" 2>/dev/null
+      state=$(poll_emulator_exit 20)
+    fi
+    if [[ "$state" == running && "$(emulator_state)" == running ]]; then
+      echo "Cleanup: sending KILL to owned emulator $EMU_PID"
+      kill -KILL "$EMU_PID" 2>/dev/null
+      state=$(poll_emulator_exit 20)
+    fi
+  fi
+  state=$(emulator_state)
+  if [[ "$state" == exited ]]; then
+    # Only reap a terminal child. Its signal exit is expected during fallback.
+    wait "$EMU_PID" >/dev/null 2>&1
+    echo "Cleanup: owned emulator exited and was reaped"
+  else
+    echo "Cleanup: emulator state=$state; refusing further signals or unbounded wait" >&2
+    cleanup_rc=1
+  fi
+  # A failed test always wins; otherwise a cleanup failure must fail the job.
+  if ((prior != 0)); then exit "$prior"; fi
+  exit "$cleanup_rc"
 }
 trap cleanup EXIT
 boot=0
@@ -87,3 +163,10 @@ run_phase write
 if "$ADB" -s "$SERIAL" shell pidof "$PKG" | grep -Eq '[0-9]'; then echo "Process did not stop"; exit 1; fi
 run_phase read
 echo "Android 13 real instrumentation stages passed, including force-stop and persistent journal reopen."
+# Isolate 16 MiB stages in fresh processes to bound JVM lifetime and preserve attribution.
+for phase in saf-export saf-import saf-reopen saf-reject; do
+  "$ADB" -s "$SERIAL" shell am force-stop "$PKG"
+  if "$ADB" -s "$SERIAL" shell pidof "$PKG" | grep -Eq '[0-9]'; then echo "Process did not stop before $phase" >&2; exit 1; fi
+  run_phase "$phase"
+done
+echo "Android 13 native DocumentsUI exact-cap export, cancellation, replacement, force-stop reopen and cap+1 rejection stages passed."
