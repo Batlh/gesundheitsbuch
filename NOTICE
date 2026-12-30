@@ -1,0 +1,6 @@
+Gesundheitsbuch — QA source candidate
+This project contains original project-specific Java code and XML resources.
+No third-party source files or external runtime dependencies are bundled.
+The build uses Android SDK tools, OpenJDK/Temurin and Gradle; these remain separately installed under their own respective licenses and are not included in the source archive.
+The host validation-only harness uses org.json JSON-java (not bundled; used for host validation only). Android runtime uses android.jar platform APIs.
+Repository owner selected Apache-2.0. Preserve the existing repository LICENSE template unchanged; this source archive does not override it.

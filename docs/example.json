@@ -1,0 +1,6 @@
+{
+ "schema":"health-journal/1",
+ "plans":[{"id":"00000000-0000-4000-8000-000000000001","name":"Synthetic example only","dose":"1","doseUnit":"example-unit","quantity":"1","time":"08:00","zone":"Europe/Berlin","start":"2027-01-01","end":null}],
+ "events":[{"id":"00000000-0000-4000-8000-000000000002","planId":"00000000-0000-4000-8000-000000000001","date":"2027-01-01","occurrence":"00000000-0000-4000-8000-000000000001@2027-01-01T08:00[Europe/Berlin]","status":"UNSURE","recordedAt":"2027-01-01T07:15:00Z","supersedes":null}],
+ "measurements":[{"id":"00000000-0000-4000-8000-000000000003","type":"glucose","unit":"mmol/L","value":"5.4","recordedAt":"2027-01-01T09:00:00Z","zone":"Europe/Berlin","context":"Synthetic only"}]
+}

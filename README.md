@@ -1,1 +1,18 @@
-# gesundheitsbuch
+# Gesundheitsbuch — QA candidate R01
+
+[Deutsch](README_DE.md) · Apache-2.0 (see repository LICENSE)
+Offline native Android diary. **Test build, not a medical device or treatment assistant. Not for relying on unverified alerts. No real health data in QA.**
+Features: daily medication schedule and date calendar; deliberate taken/not taken/unsure confirmation, audit corrections, no inferred doses; manual glucose, blood pressure, pulse, oxygen saturation, temperature, weight; large child-mode buttons and neutral record wording; DE/EN, system/light/dark; user-selected JSON/CSV export and explicit validated JSON replacement. No diagnosis or dose/insulin calculation. No internet permission, analytics, ads, account or age data.
+Local records encrypted AES-256-GCM with random IV and device Android Keystore key, atomic encrypted snapshots in no-backup app storage. Key unavailable means fail closed, not reset. No remote sync and backups disabled; Android device unlock protects key only under normal platform security, no separate app PIN/biometric yet. Screenshots disabled. Clear app data/uninstall/key failure can destroy journal; explicit exports are plaintext and should be protected. Child mode is a UI preference, not a separate supervised profile. A hardware-backed key is not guaranteed. Schedules use stable plan zone, daily recurrence only (additional plans support different times). No background reminder timing guarantee; Android can defer inexact alarms, force stop suppresses them, reboot/time change/zone triggers reschedule when possible. Notifications generic and hidden on secure lock screen. Permission requested from settings. No threshold warnings, BLE, clinical summaries, PDF or caregiver accounts yet.
+## Build
+Android SDK 35, build-tools 35.0.0, AGP 8.7.3, Gradle 8.10.2, JDK 21 (JDK17+ required). `gradle :app:assembleDebug` (or wrapper if provided). Production package intended `io.github.batlh.gesundheitsbuch`, debug package suffix `.qa`, disposable debug signer, not release key. QA versionCode 1. Release build/signing still pending. This repository branch is a QA candidate; no production release.
+Official toolchain/reference:
+* https://developer.android.com/build/releases/agp-8-7-0-release-notes
+* https://developer.android.com/develop/background-work/services/alarms
+* https://developer.android.com/privacy-and-security/keystore
+* https://developer.android.com/training/data-storage/shared/documents-files
+## Local release key handoff
+The release signing identity is managed separately by the maintainer in protected local storage. Do not generate or substitute a new release identity for this app. Release signing and device acceptance are pending. Keep the keystore and recovery password out of Git and every deliverable; keep an independent encrypted backup privately. Sign CI only using protected repository Secrets or controlled local signing; never publish signing fingerprint outside the verification workflow. Verify package and signer on an isolated QA device; never replace the release automatically.
+
+## Test-build fallback
+If the Gradle Android plugin repository is temporarily unreachable, the app has no external runtime dependencies and `build-qa-sdk.sh` builds exactly the same Java/resource sources using official SDK tools: aapt2 → javac → d8 → zipalign → apksigner. The script creates an isolated disposable QA signer in the ignored `.qa-build/private` directory. Do not copy it or use for production. The manifest is transformed only for the distinct QA package and explicit version/SDK metadata. The Gradle project remains the intended normal build path but plugin resolution was not verified in this cloud environment.
