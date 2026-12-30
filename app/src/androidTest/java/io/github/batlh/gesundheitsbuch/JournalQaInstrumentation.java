@@ -42,6 +42,7 @@ public final class JournalQaInstrumentation extends Instrumentation {
             String phase=args==null?"":args.getString("phase","");
             if ("write".equals(phase)) writePhase();
             else if ("read".equals(phase)) readPhase();
+            else if ("saf-cancel-export".equals(phase)) safCancelExport();
             else if ("saf-export".equals(phase)) safExport();
             else if ("saf-import".equals(phase)) safImport();
             else if ("saf-reopen".equals(phase)) safReopen();
@@ -483,7 +484,6 @@ public final class JournalQaInstrumentation extends Instrumentation {
     // Native SAF UI regression. All file operations are limited to one synthetic
     // file on a fresh CI emulator, never a user's phone or a real health record.
     private static final String SAF_NAME="ghj-r01-qa-boundary.json";
-    private static final String SAF_PATH="/sdcard/Download/"+SAF_NAME;
     private static final int CAP=16*1024*1024;
     private boolean pickerNode(AccessibilityNodeInfo n){
         if(n==null||n.getPackageName()==null)return false;
@@ -627,21 +627,6 @@ public final class JournalQaInstrumentation extends Instrumentation {
             byte[] buf=new byte[8192];int n;while((n=in.read(buf))!=-1)d.update(buf,0,n);
         }return hexDigest(d.digest());
     }
-    private String shell(String command)throws Exception{
-        // Callers use only fixed QA emulator commands and fixed filename.
-        try(android.os.ParcelFileDescriptor fd=getUiAutomation().executeShellCommand(command);
-            java.io.InputStream in=new android.os.ParcelFileDescriptor.AutoCloseInputStream(fd)){
-            byte[] data=in.readNBytes(4097);
-            if(data.length>4096)throw new AssertionError("Unexpected shell output length");
-            return new String(data,java.nio.charset.StandardCharsets.UTF_8).trim();
-        }
-    }
-    private String[] exportFacts()throws Exception{
-        String raw=shell("if test -f "+SAF_PATH+"; then wc -c < "+SAF_PATH+"; sha256sum "+SAF_PATH+"; else echo MISSING; fi");
-        java.util.regex.Matcher m=java.util.regex.Pattern.compile("(\\d+)\\s+([0-9a-f]{64})\\s+\\S+").matcher(raw);
-        if(!m.matches())throw new AssertionError("Native output file unavailable or unreadable");
-        return new String[]{m.group(1),m.group(2)};
-    }
     private java.io.File expectedDigestFile(){return new java.io.File(getTargetContext().getCacheDir(),"qa-saf-expected-sha.txt");}
     private void writeExpected(String digest)throws Exception{
         try(java.io.FileOutputStream out=new java.io.FileOutputStream(expectedDigestFile())){out.write(digest.getBytes(java.nio.charset.StandardCharsets.US_ASCII));}
@@ -687,7 +672,9 @@ public final class JournalQaInstrumentation extends Instrumentation {
         JSONObject o=exactCapJournal();
         byte[] compact=Store.encodeCompact(o);
         require(Store.MAX_JOURNAL_BYTES==CAP&&compact.length==CAP,"actual Android serializer schema-valid exactly 16777216 bytes");
-        writeExpected(shaBytes(compact));compact=null;
+        String digest=shaBytes(compact);
+        writeExpected(digest);compact=null;
+        sendStatus(0,status("SAF_EXPECTED_SHA256="+digest));
         new Store(getTargetContext()).save(o);
         require(journalFile().length()==CAP+29L,"actual encrypted exact-cap envelope size");
     }
@@ -701,24 +688,28 @@ public final class JournalQaInstrumentation extends Instrumentation {
         // Read actual Activity model, not an independently constructed fixture.
         return shaBytes(Store.encodeCompact(((MainActivity)current).data));
     }
-    private void safExport()throws Exception{
-        require("MISSING".equals(shell("if test -f "+SAF_PATH+"; then echo EXISTS; else echo MISSING; fi")),"fresh synthetic output absent");
+    // Host runner verifies fixed synthetic output absence before and after this
+    // phase, because reading a UiAutomation shell pipe hung on real API33 CI.
+    private void safCancelExport()throws Exception{
+        sendStatus(0,status("SAF_STAGE seed exact Android boundary fixture"));
         seedBoundary();launch();enablePickerIds();
         String encryptedBefore=shaFile(journalFile());
         require(expectedDigest().equals(currentModelDigest()),"actual Activity reopens exact-cap journal");
         click("Settings / data","Einstellungen / Daten");
         beginExport();nativeBack();awaitOwn("Settings and data","Einstellungen und Daten");
         require(encryptedBefore.equals(shaFile(journalFile())),"picker cancellation leaves encrypted journal byte-identical");
-        require("MISSING".equals(shell("if test -f "+SAF_PATH+"; then echo EXISTS; else echo MISSING; fi")),"picker cancellation created no QA output");
+    }
+    private void safExport()throws Exception{
+        launch();enablePickerIds();
+        String encryptedBefore=shaFile(journalFile());
+        require(expectedDigest().equals(currentModelDigest()),"exact-cap journal remains intact after cancellation and force-stop");
+        click("Settings / data","Einstellungen / Daten");
         beginExport();saveNativeFile();
-        String[] facts=exportFacts();
-        require(Integer.toString(CAP).equals(facts[0]),"native export has exact 16 MiB length");
-        require(expectedDigest().equals(facts[1]),"native exported bytes match Android compact serializer");
         require(encryptedBefore.equals(shaFile(journalFile())),"successful export leaves encrypted journal byte-identical");
+        // Host runner verifies actual native output byte length and digest.
     }
     private void safImport()throws Exception{
-        String[] facts=exportFacts();
-        require(Integer.toString(CAP).equals(facts[0])&&expectedDigest().equals(facts[1]),"native file exact cap still intact before import");
+        // Host runner proves native file length and digest immediately before this phase.
         seedSmall();launch();enablePickerIds();
         String encryptedBefore=shaFile(journalFile()),modelBefore=currentModelDigest();
         click("Settings / data","Einstellungen / Daten");
@@ -741,11 +732,8 @@ public final class JournalQaInstrumentation extends Instrumentation {
         require(expectedDigest().equals(currentModelDigest()),"restored journal after fresh process matches native export");
     }
     private void safReject()throws Exception{
-        String[] facts=exportFacts();
-        require(Integer.toString(CAP).equals(facts[0])&&expectedDigest().equals(facts[1]),"original QA native file verified before mutation");
-        require("APPENDED".equals(shell("printf ' ' >> "+SAF_PATH+" && echo APPENDED")),"append one legal JSON whitespace byte to synthetic file");
-        facts=exportFacts();
-        require(Integer.toString(CAP+1).equals(facts[0]),"native raw input exactly cap plus one");
+        // Host runner verifies exact-cap source, appends one whitespace byte, and
+        // verifies the cap+1 byte length before invoking this fresh process.
         seedSmall();launch();enablePickerIds();
         String encryptedBefore=shaFile(journalFile()),modelBefore=currentModelDigest();
         click("Settings / data","Einstellungen / Daten");

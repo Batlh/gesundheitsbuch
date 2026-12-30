@@ -152,7 +152,7 @@ if [[ "$boot" != 1 ]]; then tail -100 "$RUNNER_TEMP/gj-emulator.log"; echo "Andr
 run_phase() {
   local phase="$1" log="$RUNNER_TEMP/gj-$1.log"
   # am instrument exit status alone is not reliable. Require custom PASS AND success code.
-  timeout 240 "$ADB" -s "$SERIAL" shell am instrument -w -r -e phase "$phase" "$TEST" | tee "$log"
+  timeout --signal=TERM --kill-after=5s 240s "$ADB" -s "$SERIAL" shell am instrument -w -r -e phase "$phase" "$TEST" | tee "$log"
   grep -Fq "GHJ_QA_PASS phase=$phase" "$log"
   grep -Eq '^INSTRUMENTATION_CODE: -1[[:space:]]*$' "$log"
   ! grep -Fq 'GHJ_QA_FAIL' "$log"
@@ -163,10 +163,58 @@ run_phase write
 if "$ADB" -s "$SERIAL" shell pidof "$PKG" | grep -Eq '[0-9]'; then echo "Process did not stop"; exit 1; fi
 run_phase read
 echo "Android 13 real instrumentation stages passed, including force-stop and persistent journal reopen."
-# Isolate 16 MiB stages in fresh processes to bound JVM lifetime and preserve attribution.
-for phase in saf-export saf-import saf-reopen saf-reject; do
-  "$ADB" -s "$SERIAL" shell am force-stop "$PKG"
-  if "$ADB" -s "$SERIAL" shell pidof "$PKG" | grep -Eq '[0-9]'; then echo "Process did not stop before $phase" >&2; exit 1; fi
+# Host-only fixed synthetic file checks. No shell pipes inside Android instrumentation.
+# This ADB serial belongs solely to the fresh QA emulator validated above.
+SAF_PATH=/sdcard/Download/ghj-r01-qa-boundary.json
+saf_adb() {
+  timeout --signal=TERM --kill-after=3s 15s "$ADB" -s "$SERIAL" shell "$1" | tr -d '\r'
+}
+saf_absent() {
+  local where="$1" observed
+  observed=$(saf_adb "if test -e '$SAF_PATH'; then echo EXISTS; else echo MISSING; fi")
+  [[ "$observed" == MISSING ]] || { echo "SAF FAIL: fixed output not absent ($where)" >&2; return 1; }
+  echo "SAF HOST PASS: fixed native output absent $where"
+}
+saf_facts() {
+  local raw unused trailing line_path
+  local -a lines
+  raw=$(saf_adb "set -e; test -f '$SAF_PATH'; wc -c < '$SAF_PATH'; sha256sum '$SAF_PATH'")
+  mapfile -t lines <<< "$raw"
+  [[ ${#lines[@]} == 2 ]] || { echo "SAF FAIL: missing/malformed file metadata" >&2; return 1; }
+  read -r SAF_BYTES unused <<< "${lines[0]}"
+  [[ "$SAF_BYTES" =~ ^[0-9]+$ && -z "$unused" ]] || { echo "SAF FAIL: malformed byte count" >&2; return 1; }
+  read -r SAF_SHA line_path trailing <<< "${lines[1]}"
+  [[ "$SAF_SHA" =~ ^[0-9a-f]{64}$ && "$line_path" == "$SAF_PATH" && -z "$trailing" ]] || { echo "SAF FAIL: malformed digest metadata" >&2; return 1; }
+}
+saf_exact() {
+  saf_facts
+  [[ "$SAF_BYTES" == 16777216 && "$SAF_SHA" == "$SAF_EXPECTED" ]] || { echo "SAF FAIL: native file length/hash differs from exact Android compact serializer" >&2; return 1; }
+  echo "SAF HOST PASS: exact native file bytes=16777216 SHA256=$SAF_SHA ($1)"
+}
+saf_phase() {
+  local phase="$1" stopped
+  saf_adb "am force-stop '$PKG'" >/dev/null
+  stopped=$(saf_adb "if pidof '$PKG' >/dev/null; then echo RUNNING; else echo STOPPED; fi")
+  [[ "$stopped" == STOPPED ]] || { echo "Process did not stop before $phase" >&2; return 1; }
+  echo "SAF HOST: starting $phase"
   run_phase "$phase"
-done
+}
+saf_absent "before cancellation"
+saf_phase saf-cancel-export
+saf_absent "after cancellation"
+# Marker comes only from the actual Android serializer, not a host implementation.
+mapfile -t expected_lines < <(tr -d '\r' < "$RUNNER_TEMP/gj-saf-cancel-export.log" | grep -E '^SAF_EXPECTED_SHA256=[0-9a-f]{64}$' || true)
+[[ ${#expected_lines[@]} == 1 ]] || { echo "SAF FAIL: missing/ambiguous Android compact digest marker" >&2; exit 1; }
+SAF_EXPECTED=${expected_lines[0]#SAF_EXPECTED_SHA256=}
+saf_phase saf-export
+saf_exact "exported"
+saf_exact "before import"
+saf_phase saf-import
+saf_phase saf-reopen
+saf_exact "before one-byte mutation"
+[[ "$(saf_adb "printf ' ' >> '$SAF_PATH' && echo APPENDED")" == APPENDED ]] || { echo "SAF FAIL: synthetic one-byte append failed" >&2; exit 1; }
+saf_facts
+[[ "$SAF_BYTES" == 16777217 && "$SAF_SHA" != "$SAF_EXPECTED" ]] || { echo "SAF FAIL: input not exact cap+1" >&2; exit 1; }
+echo "SAF HOST PASS: native oversize input bytes=16777217 after legal whitespace append"
+saf_phase saf-reject
 echo "Android 13 native DocumentsUI exact-cap export, cancellation, replacement, force-stop reopen and cap+1 rejection stages passed."
