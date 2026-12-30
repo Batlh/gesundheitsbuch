@@ -586,11 +586,113 @@ public final class JournalQaInstrumentation extends Instrumentation {
         }
         throw new AssertionError("Native picker did not cancel");
     }
-    private void selectDownloads(){
-        // Verified AOSP API33 strings: drawer_open "Show roots"; Downloads root.
+    private String pickerId(AccessibilityNodeInfo root,String suffix){
+        return root.getPackageName()+":id/"+suffix;
+    }
+    private boolean samePicker(AccessibilityNodeInfo root,String packageName){
+        return pickerNode(root)&&packageName.contentEquals(root.getPackageName());
+    }
+    private AccessibilityNodeInfo visibleDrawer(AccessibilityNodeInfo root){
+        return pickerFind(root,pickerId(root,"roots_list"),null,null,false);
+    }
+    private boolean drawerClosed(AccessibilityNodeInfo root){
+        // AOSP may retain underlying directory nodes while the drawer is open.
+        return visibleDrawer(root)==null&&pickerFind(root,null,null,"Hide roots",false)==null
+                &&pickerFind(root,null,null,"Show roots",false)!=null;
+    }
+    private boolean downloadsBreadcrumb(AccessibilityNodeInfo root){
+        AccessibilityNodeInfo crumbs=pickerFind(root,pickerId(root,"horizontal_breadcrumb"),null,null,false);
+        if(crumbs==null)return false;
+        // Exact top-level Downloads, not a parent breadcrumb of another folder.
+        return countPickerId(crumbs,pickerId(root,"breadcrumb_text"))==1
+                &&pickerFind(crumbs,pickerId(root,"breadcrumb_text"),"Downloads",null,false)!=null;
+    }
+    private int countPickerId(AccessibilityNodeInfo node,String id){
+        if(node==null)return 0;
+        int count=pickerNode(node)&&node.isVisibleToUser()&&id.equals(node.getViewIdResourceName())?1:0;
+        for(int i=0;i<node.getChildCount();i++)count+=countPickerId(node.getChild(i),id);
+        return count;
+    }
+    private boolean downloadsLocation(AccessibilityNodeInfo root){
+        if(!drawerClosed(root))return false;
+        if(downloadsBreadcrumb(root))return true;
+        // The create picker may omit the breadcrumb strip; verify exact toolbar
+        // title only if no visible breadcrumb contradicts it.
+        AccessibilityNodeInfo crumbs=pickerFind(root,pickerId(root,"horizontal_breadcrumb"),null,null,false);
+        if(countPickerId(crumbs,pickerId(root,"breadcrumb_text"))!=0)return false;
+        AccessibilityNodeInfo toolbar=pickerFind(root,pickerId(root,"toolbar"),null,null,false);
+        return pickerFind(toolbar,null,"Downloads",null,false)!=null;
+    }
+    private boolean clickablePickerRow(AccessibilityNodeInfo n){
+        return pickerNode(n)&&n.isVisibleToUser()&&n.isEnabled()&&n.isClickable();
+    }
+    private AccessibilityNodeInfo downloadsDrawerRow(AccessibilityNodeInfo root){
+        AccessibilityNodeInfo roots=visibleDrawer(root);
+        if(roots==null)return null;
+        AccessibilityNodeInfo matched=null;
+        // Root rows are direct children of the observed native roots_list.
+        for(int i=0;i<roots.getChildCount();i++){
+            AccessibilityNodeInfo row=roots.getChild(i);
+            if(clickablePickerRow(row)&&pickerFind(row,"android:id/title","Downloads",null,false)!=null){
+                if(matched!=null)throw new AssertionError("Ambiguous Downloads root rows");
+                matched=row;
+            }
+        }
+        return matched;
+    }
+    private void collectFileRows(AccessibilityNodeInfo node,String itemId,List<AccessibilityNodeInfo> result){
+        if(node==null)return;
+        if(clickablePickerRow(node)&&itemId.equals(node.getViewIdResourceName())
+                &&pickerFind(node,null,SAF_NAME,null,false)!=null){
+            result.add(node);return;
+        }
+        for(int i=0;i<node.getChildCount();i++)collectFileRows(node.getChild(i),itemId,result);
+    }
+    private AccessibilityNodeInfo exactNativeFileRow(AccessibilityNodeInfo root){
+        AccessibilityNodeInfo list=pickerFind(root,pickerId(root,"dir_list"),null,null,false);
+        List<AccessibilityNodeInfo> rows=new ArrayList<>();
+        collectFileRows(list,pickerId(root,"item_root"),rows);
+        if(rows.size()>1)throw new AssertionError("Ambiguous exact QA filename in native directory");
+        return rows.isEmpty()?null:rows.get(0);
+    }
+    private AssertionError pickerStateFailure(String reason){
+        return new AssertionError(reason+"\n"+dialogDiagnostics(getUiAutomation(),
+                new String[]{"Downloads","Show roots","Hide roots"},new String[]{"Save",SAF_NAME}));
+    }
+    private void selectDownloads(boolean opening){
         AccessibilityNodeInfo root=awaitPicker();
-        if(pickerFind(root,null,null,"Hide roots",false)==null)pickerClick(null,null,"Show roots");
-        pickerClick(null,"Downloads",null);
+        String packageName=root.getPackageName().toString();
+        // An OPEN_DOCUMENT picker can retain the Downloads directory. Do not
+        // reopen the drawer if both exact current breadcrumb and file row prove it.
+        if(opening&&drawerClosed(root)&&downloadsBreadcrumb(root)&&exactNativeFileRow(root)!=null){
+            require(true,"native Downloads already open with exact QA file row");
+            return;
+        }
+        // CREATE_DOCUMENT retains the existing proven drawer-navigation flow.
+        if(visibleDrawer(root)==null&&pickerFind(root,null,null,"Hide roots",false)==null)
+            pickerClick(null,null,"Show roots");
+        long deadline=SystemClock.uptimeMillis()+20000L;
+        boolean selected=false;
+        while(SystemClock.uptimeMillis()<deadline){
+            root=getUiAutomation().getRootInActiveWindow();
+            if(!samePicker(root,packageName))throw pickerStateFailure("Native picker window changed during Downloads navigation");
+            if(selected){
+                if(downloadsLocation(root)){
+                    require(true,"native Downloads drawer row selected; drawer closed and location verified");
+                    return;
+                }
+            }else{
+                // Fresh tree on each attempt. Never match the duplicate toolbar
+                // or breadcrumb Downloads text, and never retry a successful click.
+                AccessibilityNodeInfo row=downloadsDrawerRow(root);
+                if(row!=null&&row.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                    selected=true;
+                    waitForIdleSync();
+                }
+            }
+            SystemClock.sleep(150L);
+        }
+        throw pickerStateFailure("Native scoped Downloads drawer action/location unavailable");
     }
     private void beginExport(){
         click("Export JSON backup","JSON-Sicherung exportieren");
@@ -603,7 +705,7 @@ public final class JournalQaInstrumentation extends Instrumentation {
         require(pickerNode(awaitPicker()),"real native OPEN_DOCUMENT picker");
     }
     private void saveNativeFile(){
-        selectDownloads();
+        selectDownloads(false);
         AccessibilityNodeInfo name=awaitPickerControl("android:id/title",null,null,true);
         Bundle value=new Bundle();
         value.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,SAF_NAME);
@@ -613,8 +715,21 @@ public final class JournalQaInstrumentation extends Instrumentation {
         awaitOwn("Settings and data","Einstellungen und Daten");
     }
     private void openNativeFile(){
-        selectDownloads();
-        pickerClick(null,SAF_NAME,null);
+        selectDownloads(true);
+        String packageName=awaitPicker().getPackageName().toString();
+        long deadline=SystemClock.uptimeMillis()+20000L;
+        while(SystemClock.uptimeMillis()<deadline){
+            AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(!samePicker(root,packageName)||!downloadsLocation(root))
+                throw pickerStateFailure("Native picker left verified Downloads before file selection");
+            AccessibilityNodeInfo row=exactNativeFileRow(root);
+            if(row!=null&&row.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                require(true,"native exact QA filename selected from Downloads item row");
+                waitForIdleSync();return;
+            }
+            SystemClock.sleep(150L);
+        }
+        throw pickerStateFailure("Native Downloads exact QA file row unavailable");
     }
     private java.io.File journalFile(){return new java.io.File(getTargetContext().getNoBackupFilesDir(),"journal.v1.aes");}
     private static String hexDigest(byte[] bytes){
