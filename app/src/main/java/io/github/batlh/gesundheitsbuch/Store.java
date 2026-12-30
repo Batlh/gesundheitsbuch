@@ -14,6 +14,7 @@ import java.util.*;
 
 final class Store {
  static final String SCHEMA="health-journal/1";
+ static final int MAX_JOURNAL_BYTES=16*1024*1024;
  final AtomicFile f;
  Store(Context c){f=new AtomicFile(new File(c.getNoBackupFilesDir(),"journal.v1.aes"));}
  SecretKey key(boolean create)throws Exception{
@@ -35,9 +36,22 @@ final class Store {
   JSONObject o=new JSONObject(new String(plain,StandardCharsets.UTF_8)); validate(o);return o;
  }
  synchronized void save(JSONObject o)throws Exception{
-  validate(o);if(o.toString().getBytes(StandardCharsets.UTF_8).length>16*1024*1024)throw new IOException("Journal size limit");Cipher c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.ENCRYPT_MODE,key(true));byte[] iv=c.getIV();if(iv.length!=12)throw new IOException("Unexpected IV");
-  byte[] enc=c.doFinal(o.toString().getBytes(StandardCharsets.UTF_8));
+  byte[] plain=encodeCompact(o);Cipher c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.ENCRYPT_MODE,key(true));byte[] iv=c.getIV();if(iv.length!=12)throw new IOException("Unexpected IV");
+  byte[] enc=c.doFinal(plain);
   FileOutputStream s=f.startWrite();try{s.write(1);s.write(iv);s.write(enc);f.finishWrite(s);}catch(Exception e){f.failWrite(s);throw e;}
+ }
+ /** The exact same compact, validated UTF-8 bytes are used for storage and JSON export. */
+ static byte[] encodeCompact(JSONObject o)throws Exception{
+  validate(o);byte[] bytes=o.toString().getBytes(StandardCharsets.UTF_8);
+  if(bytes.length>MAX_JOURNAL_BYTES)throw new IOException("Journal size limit");return bytes;
+ }
+ /** Bound raw input before parsing, strictly decode UTF-8, and reject anything not storable. */
+ static JSONObject decodeImport(InputStream in)throws Exception{
+  if(in==null)throw new IOException("Input unavailable");
+  ByteArrayOutputStream o=new ByteArrayOutputStream();byte[] buf=new byte[8192];int n;
+  while((n=in.read(buf))!=-1){if(n>MAX_JOURNAL_BYTES-o.size())throw new IOException("Size");o.write(buf,0,n);}
+  JSONObject imported=new JSONObject(StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(o.toByteArray())).toString());
+  encodeCompact(imported);return imported;
  }
  static void decimal(String s){if(s.contains(","))throw new IllegalArgumentException("Canonical decimal required");Core.positive(s);}
  static void uuid(String s){UUID.fromString(s);}
