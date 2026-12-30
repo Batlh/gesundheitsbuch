@@ -5,7 +5,9 @@ set -euo pipefail
 : "${RUNNER_TEMP:?Runner temp required}"
 ADB="$ANDROID_HOME/platform-tools/adb"
 EMULATOR="$ANDROID_HOME/emulator/emulator"
-AVDMANAGER="$(command -v avdmanager)"
+# 22.0 emits a devices.xml error for API 33 r17 and exits 0 without creating the AVD.
+# Use the official side-by-side 12.0 AVD manager; retain current tools for every other step.
+AVDMANAGER="$ANDROID_HOME/cmdline-tools/12.0/bin/avdmanager"
 APK="app/build/outputs/apk/debug/app-debug.apk"
 TEST_APK="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 SERIAL=emulator-5554
@@ -18,7 +20,36 @@ test -c /dev/kvm
 if "$ADB" devices | tail -n +2 | grep -q '[^[:space:]]'; then
   echo "Unexpected existing ADB device; refusing test." >&2; exit 1
 fi
-printf 'no\n' | "$AVDMANAGER" create avd --force --name gj_r01_ci --package 'system-images;android-33;google_apis;x86_64' --device 'pixel_2'
+test -x "$AVDMANAGER"
+# Ensure both creator and emulator use the same fresh, private CI registry.
+export ANDROID_AVD_HOME="$RUNNER_TEMP/gj-r01-avds"
+mkdir -p "$ANDROID_AVD_HOME"
+AVD_DIR="$ANDROID_AVD_HOME/gj_r01_ci.avd"
+AVD_INI="$ANDROID_AVD_HOME/gj_r01_ci.ini"
+IMAGE="$ANDROID_HOME/system-images/android-33/google_apis/x86_64"
+for f in source.properties package.xml system.img; do test -s "$IMAGE/$f"; done
+cat "$ANDROID_HOME/cmdline-tools/12.0/source.properties"
+cat "$IMAGE/source.properties"
+grep -Fxq 'AndroidVersion.ApiLevel=33' "$IMAGE/source.properties"
+grep -Fxq 'SystemImage.Abi=x86_64' "$IMAGE/source.properties"
+grep -Fxq 'SystemImage.TagId=google_apis' "$IMAGE/source.properties"
+# Default hardware profile is documented/supported. No image metadata fabricated.
+# avdmanager can return 0 after a logged error, so require actual files and registry.
+test ! -e "$AVD_INI"; test ! -e "$AVD_DIR"
+printf 'no\n' | "$AVDMANAGER" create avd -n gj_r01_ci -k 'system-images;android-33;google_apis;x86_64' -p "$AVD_DIR"
+test -s "$AVD_INI"; test -s "$AVD_DIR/config.ini"
+grep -Fxq "path=$AVD_DIR" "$AVD_INI"
+"$AVDMANAGER" list avd
+names=$("$EMULATOR" -list-avds)
+printf '%s\n' "$names"
+grep -Fxq 'gj_r01_ci' <<< "$names"
+python3 - "$AVD_DIR/config.ini" "$IMAGE" <<'PY'
+import os,sys,pathlib
+cfg=dict(line.strip().split('=',1) for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if '=' in line)
+assert cfg.get('abi.type')=='x86_64',cfg.get('abi.type')
+assert pathlib.Path(os.environ['ANDROID_HOME'],cfg['image.sysdir.1']).resolve()==pathlib.Path(sys.argv[2]).resolve(),cfg.get('image.sysdir.1')
+print('AVD registry and API33 x86_64 system image binding verified')
+PY
 "$EMULATOR" -avd gj_r01_ci -port 5554 -accel on -gpu swiftshader_indirect -no-window -no-audio -no-snapshot -no-boot-anim -no-metrics -wipe-data > "$RUNNER_TEMP/gj-emulator.log" 2>&1 &
 EMU_PID=$!
 cleanup() {
