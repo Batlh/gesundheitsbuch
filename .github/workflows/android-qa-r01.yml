@@ -1,0 +1,57 @@
+name: Gesundheitsbuch R01 Android QA
+on:
+  push:
+    branches: ['qa/r01']
+permissions:
+  contents: read
+concurrency:
+  group: gesundheitsbuch-qa-r01
+  cancel-in-progress: true
+jobs:
+  android-qa:
+    if: github.ref == 'refs/heads/qa/r01'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4.0.4
+      - uses: gradle/actions/setup-gradle@v6.4.1
+        with:
+          gradle-version: '8.10.2'
+          cache-disabled: true
+      - name: Install SDK and Android 13 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install 'platforms;android-35' 'build-tools;34.0.0' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-33;google_apis;x86_64'
+      - name: Host core, validation and CSV tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JSON_JAR="$RUNNER_TEMP/json-20240303.jar"
+          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 -o "$JSON_JAR" 'https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar'
+          echo "3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed  $JSON_JAR" | sha256sum --check --strict
+          bash tests/run-host-tests.sh
+      - name: Compile real QA app and instrumentation APK (Gradle)
+        run: gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Merged APK privacy and manifest verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/check-qa-manifest.py app/build/outputs/apk/debug/app-debug.apk "$(command -v apkanalyzer)"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk
+      - name: Enable KVM access on ephemeral GitHub-hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Android 13 actual app UI and persistent storage smoke
+        run: bash tests/run-android-qa.sh
