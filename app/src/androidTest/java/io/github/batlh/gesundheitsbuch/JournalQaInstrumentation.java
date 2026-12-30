@@ -37,6 +37,8 @@ public final class JournalQaInstrumentation extends Instrumentation {
         final Bundle result=new Bundle();
         try {
             require(PKG.equals(getTargetContext().getPackageName()),"isolated QA package");
+            require(dialogLabelMatches("SAVE","Save","Speichern")&&dialogLabelMatches("SPEICHERN","Save","Speichern"),"Android transformed dialog labels recognized");
+            require(!dialogLabelMatches("Save schedule","Save","Speichern")&&!dialogLabelMatches("CANCEL","Save","Speichern"),"nearby unrelated controls rejected");
             String phase=args==null?"":args.getString("phase","");
             if ("write".equals(phase)) writePhase();
             else if ("read".equals(phase)) readPhase();
@@ -44,7 +46,12 @@ public final class JournalQaInstrumentation extends Instrumentation {
             result.putString("stream","\nGHJ_QA_PASS phase="+phase+" checks="+checks+"\n");
             finish(Activity.RESULT_OK,result);
         } catch(Throwable failure) {
-            result.putString("stream","\nGHJ_QA_FAIL "+failure+"\n"+android.util.Log.getStackTraceString(failure)+"\n");
+            String diagnostic="";
+            if(!String.valueOf(failure.getMessage()).contains("UI_DIAG")){
+                try{diagnostic=dialogDiagnostics(getUiAutomation(),new String[0],new String[0]);}
+                catch(Throwable unavailable){diagnostic="UI_DIAG unavailable: "+unavailable.getClass().getSimpleName();}
+            }
+            result.putString("stream","\nGHJ_QA_FAIL "+failure+"\n"+android.util.Log.getStackTraceString(failure)+"\n"+diagnostic+"\n");
             finish(Activity.RESULT_CANCELED,result);
         }
     }
@@ -132,21 +139,100 @@ public final class JournalQaInstrumentation extends Instrumentation {
         }
         return null;
     }
-    private void dialogClick(String... options) {
+    // Android 13 reports TextView.mTransformed to accessibility. Material dialog
+    // buttons use textAllCaps; SAVE and Save are the same exact semantic label.
+    static boolean dialogLabelMatches(CharSequence actual,String... options) {
+        if(actual==null)return false;
+        for(String expected:options)if(expected.equalsIgnoreCase(actual.toString()))return true;
+        return false;
+    }
+    private AccessibilityNodeInfo findDialogLabel(AccessibilityNodeInfo node,String... options) {
+        if(node==null)return null;
+        if(node.isVisibleToUser()&&dialogLabelMatches(node.getText(),options))return node;
+        for(int i=0;i<node.getChildCount();i++){
+            AccessibilityNodeInfo match=findDialogLabel(node.getChild(i),options);
+            if(match!=null)return match;
+        }
+        return null;
+    }
+    private boolean ownNode(AccessibilityNodeInfo node) {
+        return node!=null && PKG.contentEquals(node.getPackageName()==null?"":node.getPackageName());
+    }
+    // Diagnostic text is allowlisted to fixed UI labels supplied by the test.
+    // No user-entered text, timestamps, journal bytes, keys or screenshots logged.
+    private String safeLabel(CharSequence text,String[] markers,String[] labels) {
+        if(text==null)return "none";
+        if(dialogLabelMatches(text,markers)||dialogLabelMatches(text,labels))return text.toString();
+        return "<redacted length="+text.length()+">";
+    }
+    private void describe(AccessibilityNodeInfo n,StringBuilder out,int[] remaining,String[] markers,String[] labels) {
+        if(n==null||remaining[0]--<=0)return;
+        out.append("UI_NODE own=").append(ownNode(n))
+            .append(" class=").append(n.getClassName())
+            .append(" id=").append(n.getViewIdResourceName())
+            .append(" visible=").append(n.isVisibleToUser())
+            .append(" clickable=").append(n.isClickable())
+            .append(" enabled=").append(n.isEnabled())
+            .append(" text=").append(safeLabel(n.getText(),markers,labels)).append('\n');
+        for(int i=0;i<n.getChildCount()&&remaining[0]>0;i++)describe(n.getChild(i),out,remaining,markers,labels);
+    }
+    private String dialogDiagnostics(UiAutomation automation,String[] markers,String[] labels) {
+        try {
+            AccessibilityNodeInfo root=automation.getRootInActiveWindow();
+            if(root==null)return "UI_DIAG no active root";
+            StringBuilder out=new StringBuilder("UI_DIAG activeRootOwn="+ownNode(root)+" markerVisible="+(findDialogLabel(root,markers)!=null)+"\n");
+            describe(root,out,new int[]{70},markers,labels);
+            return out.toString();
+        } catch(Throwable ex) {
+            return "UI_DIAG unavailable: "+ex.getClass().getSimpleName();
+        }
+    }
+    private void dialogAction(boolean positive,String[] markers,String... options) {
         UiAutomation automation=getUiAutomation();
+        android.accessibilityservice.AccessibilityServiceInfo info=automation.getServiceInfo();
+        if(info==null)throw new AssertionError("Android accessibility service info unavailable");
+        info.flags|=android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        automation.setServiceInfo(info);
         long deadline=SystemClock.uptimeMillis()+15000L;
         while(SystemClock.uptimeMillis()<deadline) {
-            AccessibilityNodeInfo node=find(automation.getRootInActiveWindow(),options);
-            if(node!=null){
-                AccessibilityNodeInfo target=node;
-                while(target!=null&&!target.isClickable())target=target.getParent();
-                if(target!=null && target.isEnabled() && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
-                    waitForIdleSync();return;
+            AccessibilityNodeInfo root=automation.getRootInActiveWindow();
+            if(ownNode(root)&&findDialogLabel(root,markers)!=null) {
+                AccessibilityNodeInfo label=null;
+                if(positive) {
+                    // Only the framework positive button, never a generic OK/coordinate fallback.
+                    for(AccessibilityNodeInfo n:root.findAccessibilityNodeInfosByViewId("android:id/button1")){
+                        if(ownNode(n)&&n.isVisibleToUser()&&"android.widget.Button".contentEquals(n.getClassName()==null?"":n.getClassName())
+                                &&dialogLabelMatches(n.getText(),options)){
+                            label=n;break;
+                        }
+                    }
+                } else {
+                    label=findDialogLabel(root,options);
+                }
+                if(ownNode(label)&&label.isEnabled()) {
+                    AccessibilityNodeInfo target=label;
+                    // List items may place their click listener on the parent row.
+                    if(!positive)while(ownNode(target)&&!target.isClickable())target=target.getParent();
+                    if(ownNode(target)&&target.isVisibleToUser()&&target.isClickable()&&target.isEnabled()){
+                        final String displayed=label.getText().toString();
+                        final String resourceId=target.getViewIdResourceName();
+                        if(target.performAction(AccessibilityNodeInfo.ACTION_CLICK)){
+                            sendStatus(0,status("DIALOG_ACTION label="+displayed+" id="+resourceId+" positive="+positive));
+                            waitForIdleSync();return;
+                        }
+                    }
                 }
             }
             SystemClock.sleep(200L);
         }
-        throw new AssertionError("Dialog accessibility action unavailable: "+String.join(" / ",options));
+        throw new AssertionError("Dialog accessibility action unavailable: "+String.join(" / ",options)
+                +" in "+String.join(" / ",markers)+"\n"+dialogDiagnostics(automation,markers,options));
+    }
+    private void dialogPositive(String[] markers,String... options) {
+        dialogAction(true,markers,options);
+    }
+    private void dialogChoice(String[] markers,String... options) {
+        dialogAction(false,markers,options);
     }
 
     /** Reads actual device encrypted journal using the same Store used by the app. */
@@ -171,8 +257,8 @@ public final class JournalQaInstrumentation extends Instrumentation {
     }
     private void correctionTaken() {
         click("Correct entry","Eintrag korrigieren");
-        dialogClick("Taken","Genommen");
-        dialogClick("Save","Speichern");
+        dialogChoice(new String[]{"Correction, not a new dose","Korrektur, keine neue Einnahme"},"Taken","Genommen");
+        dialogPositive(new String[]{"Correct your record?","Protokoll korrigieren?"},"Save","Speichern");
     }
     private void writePhase() throws Exception {
         launch();
@@ -182,14 +268,14 @@ public final class JournalQaInstrumentation extends Instrumentation {
         require(hasTextContaining(PLAN),"synthetic generated occurrence shown");
         // Repeat exact same plan through UI. It must not create another occurrence.
         click("Overview","Zur Übersicht");addPlan();
-        dialogClick("OK");
+        dialogPositive(new String[]{"A schedule with this name and time already exists.","Ein gleichnamiger Plan zur gleichen Zeit besteht bereits."},"OK");
         click("Back","Zurück");
         counts(1,0,0);
         click("📅 Medication calendar","📅 Einnahmekalender");
         require(hasText("Unconfirmed","Nicht bestätigt"),"unconfirmed distinct from NOT_TAKEN");
         // An explicit uncertain state is not a recorded dose.
         click("? Unsure","? Unsicher");
-        dialogClick("Save","Speichern");
+        dialogPositive(new String[]{"Confirm record?","Eintrag bestätigen?"},"Save","Speichern");
         counts(1,1,0);
         JSONObject uncertain=readJournal().getJSONArray("events").getJSONObject(0);
         require("UNSURE".equals(uncertain.getString("status")),"uncertain event stored exactly");
@@ -215,7 +301,7 @@ public final class JournalQaInstrumentation extends Instrumentation {
         click("🩸 Blood glucose (mmol/L)","🩸 Blutzucker (mmol/L)");
         input("5.4","Measured value","Messwert");
         input("Synthetic QA only","Optional context (e.g. before food)","Kontext optional (z. B. vor dem Essen)");
-        click("Save measurement","Messwert speichern");dialogClick("OK");
+        click("Save measurement","Messwert speichern");dialogPositive(new String[]{"Value recorded.","Wert aufgezeichnet."},"OK");
         counts(1,2,1);
         JSONObject m=readJournal().getJSONArray("measurements").getJSONObject(0);
         require("glucose".equals(m.getString("type")),"glucose type stored");
@@ -234,7 +320,7 @@ public final class JournalQaInstrumentation extends Instrumentation {
         require(!new String(bytes,java.nio.charset.StandardCharsets.ISO_8859_1).contains(PLAN),"plan text not plaintext in stored file");
         click("Back","Zurück");click("Settings / data","Einstellungen / Daten");
         click("System / light / dark","System / Hell / Dunkel");
-        dialogClick("Dark","Dunkel");
+        dialogChoice(new String[]{"Appearance","Darstellung"},"Dark","Dunkel");
         // Activity recreates after theme selection. Do not retain or manipulate that stale Activity.
         long until=SystemClock.uptimeMillis()+15000L;
         boolean homeAgain=false;
